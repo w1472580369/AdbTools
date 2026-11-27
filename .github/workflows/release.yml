@@ -51,6 +51,21 @@ jobs:
           [IO.File]::WriteAllBytes("$PWD/AdbTools.snk", [Convert]::FromBase64String($env:SNK_BASE64))
           Write-Host "已从 Secret 还原 AdbTools.snk"
 
+      - name: Generate strong-name key when missing
+        if: ${{ env.SNK_BASE64 == '' }}
+        shell: pwsh
+        run: |
+          $snk = Join-Path $PWD "AdbTools.snk"
+          if (-not (Test-Path $snk)) {
+            $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider 2048
+            try {
+              [IO.File]::WriteAllBytes($snk, $rsa.ExportCspBlob($true))
+            } finally {
+              $rsa.Dispose()
+            }
+            Write-Host "未提供 SNK Secret，已生成临时强名称密钥 AdbTools.snk"
+          }
+
       - name: Bump assembly versions
         shell: pwsh
         run: |
