@@ -285,6 +285,16 @@ namespace AdbTools.RemoteControl
 
         private void RunAdb(string adbArgs)
         {
+            RunAdb(adbArgs, 5000);
+        }
+
+        /// <summary>
+        /// 带硬超时的 adb 调用。先异步排空 stdout/stderr 再等待退出，
+        /// 避免 adb 客户端卡住时把唤醒/清理线程永久挂死。
+        /// </summary>
+        private void RunAdb(string adbArgs, int timeoutMs)
+        {
+            Process p;
             try
             {
                 var psi = new ProcessStartInfo(_adbPath, "-s " + AdbTools.Common.Globals.QuoteSerial(_serial) + " " + adbArgs)
@@ -294,13 +304,34 @@ namespace AdbTools.RemoteControl
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
-                using (var p = Process.Start(psi))
-                {
-                    p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(5000);
-                }
+                p = Process.Start(psi);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Log?.Invoke("adb 启动失败：" + ex.Message);
+                return;
+            }
+
+            using (p)
+            {
+                var outTask = p.StandardOutput.ReadToEndAsync();
+                var errTask = p.StandardError.ReadToEndAsync();
+
+                bool exited;
+                try { exited = p.WaitForExit(timeoutMs); }
+                catch { exited = false; }
+
+                if (!exited)
+                {
+                    try { if (!p.HasExited) p.Kill(); } catch { }
+                    try { p.WaitForExit(1000); } catch { }
+                    Log?.Invoke("adb 命令超时（" + timeoutMs + "ms）：" + adbArgs);
+                    return;
+                }
+
+                try { outTask.Wait(1000); } catch { }
+                try { errTask.Wait(1000); } catch { }
+            }
         }
 
         public void Stop()

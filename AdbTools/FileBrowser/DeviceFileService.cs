@@ -976,6 +976,43 @@ namespace AdbTools.FileBrowser
         }
 
         /// <summary>
+        /// 读取单个应用的安装包路径列表。<c>pm path</c> 会为拆分 APK 返回多行，
+        /// 提取时把 base 与所有 split 一起取回，安装后才能保持完整。
+        /// </summary>
+        public List<string> GetPackageApkPaths(string package, out string error)
+        {
+            var paths = new List<string>();
+            if (string.IsNullOrWhiteSpace(package))
+            {
+                error = "包名为空";
+                return paths;
+            }
+
+            string output = RunShell("pm path " + Quote(package), 15000, out error);
+            if (output == null)
+            {
+                if (string.IsNullOrEmpty(error)) error = "读取安装包路径失败";
+                return paths;
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string raw in output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string line = raw.Trim();
+                if (!line.StartsWith("package:", StringComparison.Ordinal)) continue;
+
+                string path = line.Substring("package:".Length).Trim();
+                if (path.Length > 0 && seen.Add(path)) paths.Add(path);
+            }
+
+            if (paths.Count == 0 && string.IsNullOrEmpty(error))
+            {
+                error = "设备未返回安装包路径";
+            }
+            return paths;
+        }
+
+        /// <summary>
         /// 一次性探测一批应用能否用 run-as 访问：在设备端跑一个 for 循环，
         /// 每个包执行一次 <c>run-as pkg id</c>，有 uid 输出即为可访问。
         /// 比“每个包起一个 adb 进程”快得多，也没有多线程并发拉起 adb 的问题。

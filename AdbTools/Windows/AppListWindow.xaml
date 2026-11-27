@@ -63,6 +63,10 @@
             <Setter Property="Background" Value="#FF4F46E5" />
         </Style>
 
+        <Style x:Key="ExtractToolButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource RowButtonStyle}">
+            <Setter Property="Background" Value="#FF0284C7" />
+        </Style>
+
         <Style x:Key="ForceStopToolButtonStyle" TargetType="{x:Type Button}" BasedOn="{StaticResource RowButtonStyle}">
             <Setter Property="Background" Value="#FFDB2777" />
         </Style>
@@ -187,6 +191,9 @@
                             <Button Content="解析应用" Style="{StaticResource ResolveToolButtonStyle}"
                                     FontSize="12" Padding="10,4" Click="BatchReResolve_Click"
                                     ToolTip="从设备重新解析选中应用的名称、图标与版本" />
+                            <Button Content="提取 APK" Style="{StaticResource ExtractToolButtonStyle}"
+                                    FontSize="12" Padding="10,4" Click="BatchExtract_Click"
+                                    ToolTip="把选中应用的安装包保存到电脑，拆分 APK 会整组提取" />
                         </StackPanel>
                     </StackPanel>
                 </Grid>

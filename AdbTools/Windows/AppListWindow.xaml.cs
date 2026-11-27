@@ -4,8 +4,10 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -16,6 +18,8 @@ using System.Windows.Threading;
 
 using AdbTools;
 using AdbTools.Common;
+using AdbTools.FileBrowser;
+using WinForms = System.Windows.Forms;
 
 namespace AdbTools.Windows
 {
@@ -35,7 +39,9 @@ namespace AdbTools.Windows
         private readonly DispatcherTimer _actionTipTimer = new DispatcherTimer();
 
         private AppLabelResolver _resolver;
+        private DeviceFileService _extractService;
         private string _deviceKey;
+        private string _lastExtractDirectory;
         private bool _deviceKeyUsable;
         private int _deviceKeyAttempts;
         private int _listAttempts;
@@ -44,7 +50,8 @@ namespace AdbTools.Windows
         private int _filterIndex;
         private int _debugLoadGeneration;
         private bool _batchBusy;
-        private bool _batchCancelled;
+        private volatile bool _batchCancelled;
+        private bool _closed;
         private bool _syncingSelection;
         private ScrollViewer _dragScroller;
         private double _dragStartX;
@@ -111,9 +118,15 @@ namespace AdbTools.Windows
 
         private void Window_Closed(object sender, EventArgs e)
         {
+            _closed = true;
             _statusTimer.Stop();
             _actionTipTimer.Stop();
             _batchCancelled = true;
+            if (_extractService != null)
+            {
+                _extractService.Cancel();
+                _extractService = null;
+            }
             if (_resolver != null)
             {
                 _resolver.Stop();
@@ -776,11 +789,268 @@ namespace AdbTools.Windows
             menu.Items.Add(new Separator());
             menu.Items.Add(CreateMenuItem("复制包名", itemStyle, () => CopyText(app.PackageName, "包名")));
             menu.Items.Add(CreateMenuItem("复制 APK 路径", itemStyle, () => CopyText(app.ApkPath, "APK 路径")));
+            menu.Items.Add(new Separator());
+            menu.Items.Add(CreateMenuItem("提取 APK 到电脑", itemStyle, () => ExtractApp(app)));
+            menu.Items.Add(new Separator());
             menu.Items.Add(CreateMenuItem("解析应用", itemStyle, () => ReResolveName(app)));
 
             menu.PlacementTarget = button;
             menu.Placement = PlacementMode.Bottom;
             menu.IsOpen = true;
+        }
+
+        private void ExtractApp(AppInfo app)
+        {
+            if (app == null) return;
+            SelectOnly(app);
+            ExtractApps(new[] { app });
+        }
+
+        private void BatchExtract_Click(object sender, RoutedEventArgs e)
+        {
+            ExtractApps(GetSelectedApps());
+        }
+
+        /// <summary>
+        /// 把选中应用的安装包提取到本地：先查询 <c>pm path</c>，拆分 APK 会整组取回。
+        /// 单个应用直接保存为「应用名_包名.apk」，有多个 split 时放进同名文件夹。
+        /// </summary>
+        private void ExtractApps(IEnumerable<AppInfo> apps)
+        {
+            if (_batchBusy) return;
+
+            AppInfo[] targets = apps == null
+                ? new AppInfo[0]
+                : apps.Where(a => a != null && !a.IsBusy).Distinct().ToArray();
+            if (targets.Length == 0)
+            {
+                SetStatus("请先选择应用", ErrorBrush);
+                return;
+            }
+
+            string initial = !string.IsNullOrEmpty(_lastExtractDirectory)
+                ? _lastExtractDirectory
+                : Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            string target = PickExtractFolder("选择把 APK 提取到哪个文件夹", initial);
+            if (string.IsNullOrEmpty(target)) return;
+            _lastExtractDirectory = target;
+
+            _batchBusy = true;
+            _batchCancelled = false;
+            SetBatchBusy(true);
+            SuspendResolving();
+            progressText.Text = "提取中 0/" + targets.Length;
+
+            DeviceFileService service = new DeviceFileService(AdbPath, DeviceInfo.SerialArg);
+            service.BeginBatch();
+            _extractService = service;
+
+            int successCount = 0;
+            int fileCount = 0;
+            var failures = new List<string>();
+
+            Action finish = () =>
+            {
+                if (_closed) return;
+                if (ReferenceEquals(_extractService, service)) _extractService = null;
+                _batchBusy = false;
+                SetBatchBusy(false);
+                ResumeResolving();
+                progressText.Text = string.Empty;
+
+                string title = _batchCancelled ? "提取已停止" : "提取完成";
+                string summary = title + "：成功 " + successCount + " 个应用";
+                if (fileCount > 0) summary += "（" + fileCount + " 个文件）";
+                if (failures.Count > 0) summary += "，失败 " + failures.Count + " 个";
+                if (_batchCancelled) summary += "，其余未处理";
+
+                if (failures.Count > 0)
+                {
+                    string detail = summary + "。\r\n\r\n保存位置：" + target
+                        + "\r\n\r\n失败详情：\r\n" + string.Join("\r\n", failures);
+                    SetStatus(summary, ErrorBrush, false);
+                    ShowActionTip(title + "：成功 " + successCount + " 个，失败 " + failures.Count + " 个", false);
+                    if (!_batchCancelled)
+                    {
+                        Dialogs.Show(detail, "提取结果", MessageBoxImage.Warning, this);
+                    }
+                }
+                else
+                {
+                    string text = summary + "。保存位置：" + target;
+                    SetStatus(text, _batchCancelled ? NormalBrush : OkBrush, false);
+                    ShowActionTip(summary, !_batchCancelled);
+                }
+            };
+
+            Thread worker = new Thread(() =>
+            {
+                for (int index = 0; index < targets.Length; index++)
+                {
+                    if (_batchCancelled) break;
+
+                    AppInfo app = targets[index];
+                    string progress = "提取中 " + (index + 1) + "/" + targets.Length + "：" + app.Title;
+                    PostExtractUi(() => progressText.Text = progress);
+
+                    string pathError;
+                    List<string> paths = service.GetPackageApkPaths(app.PackageName, out pathError);
+
+                    // 已卸载的系统应用可能查不到 pm path，退回列表里记录的安装位置
+                    if ((paths == null || paths.Count == 0) && !string.IsNullOrWhiteSpace(app.ApkPath))
+                    {
+                        paths = new List<string> { app.ApkPath };
+                    }
+                    if (paths == null || paths.Count == 0)
+                    {
+                        failures.Add(app.Title + "：" + (string.IsNullOrWhiteSpace(pathError)
+                            ? "未找到安装包"
+                            : FirstLine(pathError)));
+                        continue;
+                    }
+
+                    bool multi = paths.Count > 1;
+                    string stem = BuildExtractName(app);
+                    string folder = target;
+                    if (multi)
+                    {
+                        folder = Path.Combine(target, stem);
+                        try
+                        {
+                            Directory.CreateDirectory(folder);
+                        }
+                        catch (Exception ex)
+                        {
+                            failures.Add(app.Title + "：创建文件夹失败（" + ex.Message + "）");
+                            continue;
+                        }
+                    }
+
+                    int appFiles = 0;
+                    string appError = null;
+                    var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string devicePath in paths)
+                    {
+                        if (_batchCancelled) break;
+
+                        string fileName = multi
+                            ? BuildSplitFileName(devicePath, usedNames)
+                            : stem + ".apk";
+                        string localPath = Path.Combine(folder, fileName);
+
+                        string message;
+                        bool ok = service.Transfer(false, localPath, devicePath, out message);
+                        if (_batchCancelled) break;
+
+                        if (ok)
+                        {
+                            appFiles++;
+                            fileCount++;
+                        }
+                        else if (appError == null)
+                        {
+                            appError = FirstLine(message);
+                        }
+                    }
+
+                    if (_batchCancelled) break;
+
+                    if (appError == null && appFiles == paths.Count)
+                    {
+                        successCount++;
+                    }
+                    else
+                    {
+                        failures.Add(app.Title + "：" + (appError
+                            ?? ("仅提取到 " + appFiles + "/" + paths.Count + " 个文件")));
+                    }
+                }
+
+                PostExtractUi(finish);
+            })
+            {
+                IsBackground = true,
+                Name = "apk-extract"
+            };
+            worker.Start();
+        }
+
+        private string PickExtractFolder(string title, string initial)
+        {
+            using (var dialog = new WinForms.FolderBrowserDialog())
+            {
+                dialog.Description = title;
+                dialog.ShowNewFolderButton = true;
+                if (!string.IsNullOrEmpty(initial) && Directory.Exists(initial))
+                {
+                    dialog.SelectedPath = initial;
+                }
+                return dialog.ShowDialog() == WinForms.DialogResult.OK ? dialog.SelectedPath : null;
+            }
+        }
+
+        /// <summary>后台线程回传 UI；窗口已关闭时直接丢弃。</summary>
+        private void PostExtractUi(Action action)
+        {
+            if (_closed || action == null || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+
+            try
+            {
+                Dispatcher.BeginInvoke(action);
+            }
+            catch (Exception)
+            {
+                // 窗口正在关闭，忽略
+            }
+        }
+
+        /// <summary>提取到本地的文件名：应用名 + 包名，过滤 Windows 不允许的字符并限制长度。</summary>
+        private static string BuildExtractName(AppInfo app)
+        {
+            string title = string.IsNullOrWhiteSpace(app.DisplayName) ? app.PackageName : app.DisplayName.Trim();
+            string name = SanitizeFileName(title + "_" + app.PackageName);
+            if (name.Length > 100) name = name.Substring(0, 100).TrimEnd('.', ' ');
+            return string.IsNullOrEmpty(name)
+                ? "app_" + Guid.NewGuid().ToString("N").Substring(0, 8)
+                : name;
+        }
+
+        /// <summary>拆分 APK 沿用设备上的文件名，重名时追加序号。</summary>
+        private static string BuildSplitFileName(string devicePath, HashSet<string> usedNames)
+        {
+            string name = SanitizeFileName(Path.GetFileName((devicePath ?? string.Empty).Replace('\\', '/')));
+            if (string.IsNullOrEmpty(name)) name = "split";
+            if (!name.EndsWith(".apk", StringComparison.OrdinalIgnoreCase)) name += ".apk";
+
+            string baseName = Path.GetFileNameWithoutExtension(name);
+            string extension = Path.GetExtension(name);
+            string candidate = name;
+            int index = 2;
+            while (!usedNames.Add(candidate))
+            {
+                candidate = baseName + "_" + index++ + extension;
+            }
+            return candidate;
+        }
+
+        private static string SanitizeFileName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return string.Empty;
+
+            char[] invalid = Path.GetInvalidFileNameChars();
+            StringBuilder builder = new StringBuilder(name.Length);
+            foreach (char c in name)
+            {
+                builder.Append(Array.IndexOf(invalid, c) >= 0 ? '_' : c);
+            }
+
+            string result = builder.ToString().Trim();
+            while (result.EndsWith(".", StringComparison.Ordinal)
+                || result.EndsWith(" ", StringComparison.Ordinal))
+            {
+                result = result.Substring(0, result.Length - 1);
+            }
+            return result;
         }
 
         private void ForceStop(AppInfo app)
@@ -1305,6 +1575,10 @@ namespace AdbTools.Windows
 
             _batchCancelled = true;
             stopBatchButton.IsEnabled = false;
+            if (_extractService != null)
+            {
+                _extractService.Cancel();
+            }
             SetStatus("正在停止操作，当前命令执行完后不再继续…", NormalBrush, false);
         }
 

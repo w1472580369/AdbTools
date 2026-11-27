@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace AdbTools.RemoteControl
 {
@@ -156,7 +157,8 @@ namespace AdbTools.RemoteControl
         /// <summary>取流前唤醒、解锁并保持常亮（server 自身也会 power_on，这里做双保险）。</summary>
         public void WakeUpDevice()
         {
-            RunAdb("shell \"input keyevent 224; wm dismiss-keyguard; svc power stayon true\"");
+            // 设备端 input/wm/svc 偶尔会卡住，这里给足 8 秒硬超时，超时也继续建立取流
+            RunAdb("shell \"input keyevent 224; wm dismiss-keyguard; svc power stayon true\"", 8000);
             Thread.Sleep(300);
         }
 
@@ -217,7 +219,15 @@ namespace AdbTools.RemoteControl
                         try
                         {
                             client = new TcpClient();
-                            client.Connect(IPAddress.Loopback, port);
+                            // 视频连接同样要有硬超时：adb 转发端口在 adb 服务卡死时
+                            // 可能一直不返回，Connect 会无限阻塞，拖住整个启动流程。
+                            IAsyncResult connect = client.BeginConnect(IPAddress.Loopback, port, null, null);
+                            if (!connect.AsyncWaitHandle.WaitOne(5000))
+                            {
+                                try { client.Close(); } catch { }
+                                throw new TimeoutException("连接 adb 转发端口超时");
+                            }
+                            client.EndConnect(connect);
                             NetworkStream ns = client.GetStream();
 
                             // server 的 DesktopConnection.open 按 video → control 顺序把所有通道
@@ -381,16 +391,23 @@ namespace AdbTools.RemoteControl
             string socketName = "scrcpy_" + _scid.ToString("x8", CultureInfo.InvariantCulture);
 
             int port = GetFreeTcpPort();
+            // 先登记端口：即使命令超时也由 CloseCurrent 尝试移除，避免残留转发规则
+            _forwardPort = port;
             string forwardResult = RunAdb("forward tcp:" + port.ToString(CultureInfo.InvariantCulture)
-                + " localabstract:" + socketName) ?? string.Empty;
+                + " localabstract:" + socketName);
+            if (forwardResult == null)
+            {
+                Log?.Invoke("建立 adb 转发失败：命令超时或无响应");
+                return -1;
+            }
             if (forwardResult.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0
                 || forwardResult.IndexOf("more than one", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 Log?.Invoke("建立 adb 转发失败：" + forwardResult.Trim());
                 return -1;
             }
-            _forwardPort = port;
 
+            Log?.Invoke("scrcpy: 推送 " + ServerFileName + " 到设备");
             if (!PushServer())
             {
                 Log?.Invoke("推送 scrcpy-server 失败");
@@ -452,14 +469,37 @@ namespace AdbTools.RemoteControl
                 return -1;
             }
             lock (_sync) _serverProcess = server;
+
+            // app_process 起不来（jar 损坏、SELinux 拒绝等）时会立刻退出。
+            // 先等约 0.8 秒让 server 完成 bind（raw_stream 下 server 日志走 logcat，
+            // 不会出现在 stdout，不能只依赖 "Device:" 输出来判断就绪），再确认进程存活，
+            // 避免继续去连接一个已经失效的转发端口。
+            Thread.Sleep(800);
+            bool exited = false;
+            try { exited = server.HasExited; } catch { }
+            if (exited)
+            {
+                int code = -1;
+                try { code = server.ExitCode; } catch { }
+                Log?.Invoke("设备端编码服务启动后立即退出（退出码 " + code + "），请检查设备日志");
+                return -1;
+            }
+            _serverReady = 1;
             return port;
         }
 
         private bool PushServer()
         {
-            string outText = RunAdb("push \"" + _serverPath + "\" " + DeviceServerPath);
-            // adb push 成功时输出里含文件名；失败时会输出 error
-            return outText == null || outText.IndexOf("error", StringComparison.OrdinalIgnoreCase) < 0;
+            // 推送大文件或网络较差时给足 20 秒；超时按失败处理，不能当成成功继续
+            string outText = RunAdb("push \"" + _serverPath + "\" " + DeviceServerPath, 20000);
+            if (outText == null)
+            {
+                Log?.Invoke("推送 scrcpy-server 超时或无响应");
+                return false;
+            }
+            // adb push 成功时输出里含文件名；失败时会输出 error 或 "0 files pushed"
+            return outText.IndexOf("error", StringComparison.OrdinalIgnoreCase) < 0
+                && outText.IndexOf("0 files pushed", StringComparison.OrdinalIgnoreCase) < 0;
         }
 
         /// <summary>连接稳定后才把挂起的"档位不兼容"报上去（每个档位只报一次）。</summary>
@@ -731,9 +771,20 @@ namespace AdbTools.RemoteControl
             return port;
         }
 
-        /// <summary>执行一条短 adb 命令并返回标准输出（失败返回 null）。</summary>
+        /// <summary>执行一条短 adb 命令并返回标准输出+错误输出（超时或失败返回 null）。</summary>
         private string RunAdb(string adbArgs)
         {
+            return RunAdb(adbArgs, 5000);
+        }
+
+        /// <summary>
+        /// 带硬超时的 adb 调用。必须先异步排空 stdout/stderr 再等待退出：
+        /// 旧实现先 ReadToEnd 再 WaitForExit，一旦 adb 客户端卡住会永久阻塞，
+        /// 表现为远程控制一直停在“正在启动设备端编码服务”且没有画面。
+        /// </summary>
+        private string RunAdb(string adbArgs, int timeoutMs)
+        {
+            Process p;
             try
             {
                 var psi = new ProcessStartInfo(_adbPath, "-s " + AdbTools.Common.Globals.QuoteSerial(_serial) + " " + adbArgs)
@@ -743,15 +794,45 @@ namespace AdbTools.RemoteControl
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
-                using (var p = Process.Start(psi))
-                {
-                    string text = p.StandardOutput.ReadToEnd();
-                    string err = p.StandardError.ReadToEnd();
-                    p.WaitForExit(5000);
-                    return text + err;
-                }
+                p = Process.Start(psi);
             }
-            catch { return null; }
+            catch (Exception ex)
+            {
+                Log?.Invoke("adb 启动失败：" + ex.Message);
+                return null;
+            }
+
+            using (p)
+            {
+                Task<string> outTask = p.StandardOutput.ReadToEndAsync();
+                Task<string> errTask = p.StandardError.ReadToEndAsync();
+
+                bool exited;
+                try { exited = p.WaitForExit(timeoutMs); }
+                catch { exited = false; }
+
+                if (!exited)
+                {
+                    try { if (!p.HasExited) p.Kill(); } catch { }
+                    try { p.WaitForExit(1000); } catch { }
+                    Log?.Invoke("adb 命令超时（" + timeoutMs + "ms）：" + adbArgs);
+                    return null;
+                }
+
+                // 进程已退出，给异步读取一点收尾时间；拿不到就按空串处理
+                return ReadTask(outTask) + ReadTask(errTask);
+            }
+        }
+
+        /// <summary>等待异步读取完成，避免进程退出后残留任务把线程挂住。</summary>
+        private static string ReadTask(Task<string> task)
+        {
+            try
+            {
+                if (task.Wait(1000)) return task.Result ?? string.Empty;
+            }
+            catch { }
+            return string.Empty;
         }
     }
 }

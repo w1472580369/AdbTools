@@ -611,11 +611,17 @@ namespace AdbTools.RemoteControl
                 SetStartupStep("正在匹配分辨率", "当前档位不兼容，自动切换");
             else if (msg.StartsWith("设备不支持 scrcpy server", StringComparison.Ordinal))
                 SetStartupStep("正在切换取流方式", "已回退兼容模式");
+            else if (msg.StartsWith("缺少 scrcpy-server", StringComparison.Ordinal)
+                || msg.StartsWith("建立 adb 转发失败", StringComparison.Ordinal)
+                || msg.StartsWith("推送 scrcpy-server", StringComparison.Ordinal)
+                || msg.StartsWith("启动 scrcpy server 失败", StringComparison.Ordinal)
+                || msg.StartsWith("设备端编码服务启动后立即退出", StringComparison.Ordinal))
+                SetStartupStep("启动取流失败", "设备端编码服务未能启动，正在重试或回退");
             else if (msg.StartsWith("取流停滞", StringComparison.Ordinal)
                 || msg.StartsWith("取流失败", StringComparison.Ordinal)
                 || msg.StartsWith("scrcpy 连接失败", StringComparison.Ordinal))
                 SetStartupStep("正在重新连接", "取流中断，正在重试");
-            else if (msg.StartsWith("scrcpy: [server]", StringComparison.Ordinal))
+            else if (msg.StartsWith("scrcpy: ", StringComparison.Ordinal))
                 SetStartupStep(null, "设备端编码服务启动中");
         }
 
@@ -2701,9 +2707,10 @@ namespace AdbTools.RemoteControl
             Dispatcher.BeginInvoke(new Action(UpdateStatus));
         }
 
-        /// <summary>执行一段 shell 脚本并返回标准输出（失败返回 null）。</summary>
+        /// <summary>执行一段 shell 脚本并返回标准输出（失败或超时返回 null）。</summary>
         private string RunAdbShell(string script)
         {
+            Process p;
             try
             {
                 var psi = new ProcessStartInfo(_adbPath, "-s " + AdbTools.Common.Globals.QuoteSerial(_serial) + " shell \"" + script + "\"")
@@ -2713,14 +2720,32 @@ namespace AdbTools.RemoteControl
                     UseShellExecute = false,
                     CreateNoWindow = true
                 };
-                using (var p = Process.Start(psi))
-                {
-                    string text = p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(3000);
-                    return text;
-                }
+                p = Process.Start(psi);
             }
             catch { return null; }
+
+            using (p)
+            {
+                // 先异步排空输出：旧实现先 ReadToEnd 再 WaitForExit，
+                // 一旦 adb 客户端卡住，状态/方向轮询线程会被永久挂死。
+                var outTask = p.StandardOutput.ReadToEndAsync();
+                var errTask = p.StandardError.ReadToEndAsync();
+
+                bool exited;
+                try { exited = p.WaitForExit(3000); }
+                catch { exited = false; }
+
+                if (!exited)
+                {
+                    try { if (!p.HasExited) p.Kill(); } catch { }
+                    try { p.WaitForExit(1000); } catch { }
+                    return null;
+                }
+
+                try { errTask.Wait(1000); } catch { }
+                try { return outTask.Wait(1000) ? (outTask.Result ?? string.Empty) : null; }
+                catch { return null; }
+            }
         }
 
         /// <summary>
