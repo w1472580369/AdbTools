@@ -3,6 +3,13 @@ name: Release Build
 on:
   release:
     types: [published]
+  # 手动触发：fork 或需要重新出包时，直接指定版本号构建安装包
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（不含 v 前缀），例如 1.15.0"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -29,9 +36,11 @@ jobs:
         id: ver
         shell: pwsh
         run: |
-          $tag = "${{ github.event.release.tag_name }}"
-          $v = $tag.TrimStart('v', 'V')
-          if ([string]::IsNullOrWhiteSpace($v)) { throw "无法从 tag 解析版本号：$tag" }
+          # 手动触发时用输入版本；Release 触发时用 tag
+          $v = "${{ github.event.inputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($v)) { $v = "${{ github.event.release.tag_name }}" }
+          $v = $v.TrimStart('v', 'V')
+          if ([string]::IsNullOrWhiteSpace($v)) { throw "无法解析版本号：$v" }
           "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "Version = $v"
 
@@ -111,5 +120,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # 手动触发时没有 release 对象，按版本号拼出 tag（如 v1.15.0）
+          $tag = "${{ github.event.release.tag_name }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v${{ steps.ver.outputs.version }}" }
           # 仅上传安装包 exe（文件名带版本号，如 AdbToolsInstaller-1.5.2.exe），不上传签名文件
-          gh release upload "${{ github.event.release.tag_name }}" "$env:ASSET_PATH" --clobber
+          gh release upload "$tag" "$env:ASSET_PATH" --clobber
